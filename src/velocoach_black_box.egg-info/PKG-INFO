@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: velocoach-black-box
+Version: 0.1.0
+Summary: Add your description here
+Requires-Python: >=3.13
+Description-Content-Type: text/markdown
+Requires-Dist: fitparse>=1.2.0
+Requires-Dist: goldencheetah-opendata>=0.3.1
+Requires-Dist: matplotlib>=3.10.7
+Requires-Dist: numpy>=2.3.4
+Requires-Dist: pandas>=2.3.3
+Requires-Dist: robpy>=0.0.5
+Requires-Dist: scikit-learn>=1.7.2
