@@ -1,7 +1,11 @@
 from pathlib import Path
 from opendata import OpenData
-from datetime import datetime
+from datetime import datetime, timedelta
 import pandas as pd
+import numpy as np
+import os
+
+from cycling.data import load_workouts_from_csv, plot_steady_state_efforts
 
 QUALITY_ATHLETE_IDS = [
     "00b8b415-0abd-42d6-ac3e-0d122ba63fc3",
@@ -24,68 +28,99 @@ QUALITY_ATHLETE_IDS = [
 ]
 
 od = OpenData()
-ftp_dict = {}
+athlete_id = "00b8b415-0abd-42d6-ac3e-0d122ba63fc3"
+all_athlete_critical_powers = {}
 for athlete_id in QUALITY_ATHLETE_IDS:
+    athlete_critical_powers = {}
     athlete = od.get_remote_athlete(athlete_id)
-    athlete.store_locally()
-
-    # Store workout files locally
-    dir_path = Path(f"opendata/data/{athlete_id}")
-    target_path = Path(f"data/opendata_{athlete_id}")
-    target_path.mkdir(parents=True, exist_ok=True)
-    i = 1
-    for file in dir_path.glob("*.csv"):
-        workout = pd.read_csv(file)
-        workout = workout[["secs", "power", "hr"]]
-        datetime_parts = file.stem.split("_")
-        start_timestamp = pd.Timestamp(
-            year=int(datetime_parts[0]),
-            month=int(datetime_parts[1]),
-            day=int(datetime_parts[2]),
-            hour=int(datetime_parts[3]),
-            minute=int(datetime_parts[4]),
-            second=int(datetime_parts[5]),
-        )
-        workout.index = [start_timestamp + pd.to_timedelta(workout["secs"], unit="s")]
-        workout = workout.drop(columns=["secs"])
-        workout.columns = ["power", "heart_rate"]
-        workout.to_csv(target_path / f"workout_{i}.csv")
-        i += 1
-
-    # get FTP data from athlete rides
     metadata = athlete.metadata["RIDES"]
-    ftp_dict_athlete = {}
     for date, ride in metadata.items():
         if date < "2000/01/01 00:00:00 UTC":
             continue
+        critical_powers = {}
         try:
-            ftp = float(ride["METRICS"]["a_coggan_np"][0]) / float(
+            critical_powers["FTP"] = float(ride["METRICS"]["a_coggan_np"][0]) / float(
                 ride["METRICS"]["a_coggan_if"][0]
             )
+            critical_powers["20m"] = float(ride["METRICS"]["20m_critical_power"])
+            critical_powers["30m"] = float(ride["METRICS"]["30m_critical_power"])
+            critical_powers["60m"] = float(ride["METRICS"]["60m_critical_power"])
             date = datetime.strptime(date, "%Y/%m/%d %H:%M:%S UTC")
-            ftp_dict_athlete[date] = ftp
+            athlete_critical_powers[date] = critical_powers
         except KeyError:
             continue
-    ftp_dict[athlete_id] = ftp_dict_athlete
-
+    all_athlete_critical_powers[athlete_id] = athlete_critical_powers
 
 # Convert to DataFrame for analysis
 df_list = []
-for athlete_id, ftp_data in ftp_dict.items():
-    for date, ftp in ftp_data.items():
-        row = {"athlete_id": athlete_id, "date": date, "FTP": ftp}
+for athlete_id, critical_powers in all_athlete_critical_powers.items():
+    for date, powers in critical_powers.items():
+        row = {"athlete_id": athlete_id, "date": date, **powers}
         df_list.append(row)
 
-ftp_df = pd.DataFrame(df_list)
-ftp_df.sort_values("date", inplace=True)
+cp_df = pd.DataFrame(df_list)
+cp_df.sort_values("date", inplace=True)
+print(cp_df.head())
 
+import matplotlib.pyplot as plt
 import json
 
-with open("athlete_settings.json", "r") as f:
-    athlete_settings = json.load(f)
+# Load athlete FTPs from settings
+try:
+    with open("athlete_settings.json", "r") as f:
+        athlete_settings = json.load(f)
+except FileNotFoundError:
+    athlete_settings = {}
+
+path = Path("FTP_investigation")
+path.mkdir(exist_ok=True)
+
+# Create plots
+for athlete_id in QUALITY_ATHLETE_IDS:
+    ftp = 0
+    if athlete_id in athlete_settings and "ftp" in athlete_settings[athlete_id]:
+        ftp = athlete_settings[athlete_id]["ftp"]
+    fig, axes = plt.subplots(2, 2, figsize=(15, 10))
+    durations = ["FTP", "20m", "30m", "60m"]
+
+    for idx, duration in enumerate(durations):
+        ax = axes[idx // 2, idx % 2]
+
+        athlete_data = cp_df[cp_df["athlete_id"] == athlete_id]
+        if not athlete_data.empty:
+            ax.plot(
+                athlete_data["date"],
+                athlete_data[duration],
+                marker="o",
+                alpha=0.6,
+            )
+            ax.axhline(
+                y=ftp, color="r", linestyle="--", linewidth=2, label=f"FTP: {ftp}W"
+            )
+
+        # Set y-axis limits and ticks based on data range
+        if not athlete_data.empty:
+            y_min = max(0, athlete_data[duration].min() - 50)
+            y_max = max(ftp + 10, athlete_data[duration].max() + 50)
+            ax.set_ylim(y_min, y_max)
+            ax.set_yticks(np.arange(int(y_min), int(y_max) + 1, 50))
+
+        ax.set_xlabel("Date", fontsize=11)
+        ax.set_ylabel("Power (W)", fontsize=11)
+        ax.set_title(
+            f"{duration} Critical Power Over Time", fontsize=12, fontweight="bold"
+        )
+        ax.grid(True, alpha=0.3)
+        ax.tick_params(axis="both", which="major", labelsize=10)
+
+    plt.tight_layout()
+    plt.savefig(
+        path / f"{athlete_id}_critical_power_analysis.png", dpi=300, bbox_inches="tight"
+    )
+    plt.close()
 
 for athlete_id in QUALITY_ATHLETE_IDS:
-    athlete_data = ftp_df[ftp_df["athlete_id"] == athlete_id]
+    athlete_data = cp_df[cp_df["athlete_id"] == athlete_id]
     date_range = athlete_settings[athlete_id]["date_range"]
     start_date = datetime.strptime(date_range[0], "%Y-%m-%d")
     end_date = datetime.strptime(date_range[1], "%Y-%m-%d")
@@ -101,3 +136,40 @@ for athlete_id in QUALITY_ATHLETE_IDS:
     athlete_settings[athlete_id]["calculated_ftp"] = ftp_mean
 with open("athlete_settings.json", "w") as f:
     json.dump(athlete_settings, f, indent=4)
+# import json
+
+# with open("athlete_yob.json", "w") as f:
+#     json.dump(athlete_yob, f, indent=4)
+
+# athlete = od.get_remote_athlete(athlete_id)
+# athlete.store_locally()
+# athlete = od.get_local_athlete(athlete_id)
+# activities = athlete.activities()
+# os.mkdir(f"data/opendata_{athlete_id}")
+# i = 1
+# for activity in list(activities):
+#     date = datetime.strptime(activity.metadata["date"], "%Y/%m/%d %H:%M:%S UTC")
+#     if date.year < 2000:  # skip invalid dates
+#         continue
+#     timestamps = [date + timedelta(seconds=secs) for secs in activity.data.secs]
+#     power_data = activity.data.power
+#     hr_data = activity.data.hr
+#     altitude_data = activity.data.alt
+#     workout_df = pd.DataFrame(
+#         {
+#             "power": power_data,
+#             "heart_rate": hr_data,
+#             "altitude": altitude_data,
+#         }
+#     )
+#     workout_df.set_index(pd.DatetimeIndex(timestamps), inplace=True)
+#     if len(workout_df) == 0:
+#         continue
+#     elif np.nansum(power_data) == 0:
+#         continue
+#     elif np.nansum(hr_data) == 0:
+#         continue
+#     else:
+#         print(f"Saved workout {i} with power and heart rate data.")
+#         workout_df.to_csv(f"data/opendata_{athlete_id}/workout_{i}.csv")
+#         i += 1

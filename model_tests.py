@@ -4,7 +4,7 @@ import pandas as pd
 from datetime import datetime
 from progress.bar import ChargingBar
 
-from src.cycling.model import Model, evaluate
+from src.cycling.model import Data, Model, evaluate
 from src.cycling.data import load_workouts_from_csv
 
 
@@ -64,7 +64,7 @@ def main(model, athlete_index, all_athletes):
             date_range=date_range,
             cross_validation_k=10,
             identifier=datetime.now(),
-            metric="all_intensity_performance",
+            metric="all_intensity_performance",  # intensity_performance or composite_performance OR all_intensity_performance
         )
         evaluate(model_obj, save=True)
     elif all_athletes:
@@ -102,7 +102,7 @@ def main(model, athlete_index, all_athletes):
                 date_range=date_range,
                 cross_validation_k=10,
                 identifier=datetime.now(),
-                metric="all_intensity_performance",
+                metric="all_intensity_performance",  # intensity_performance or composite_performance OR all_intensity_performance
             )
             evaluate(model_obj, save=True)
     else:

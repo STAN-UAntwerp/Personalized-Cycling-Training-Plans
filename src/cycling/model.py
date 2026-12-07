@@ -133,7 +133,9 @@ def data_ctl_change(data: Data, decay: int):
 
     ctl_lag = ctl.shift(7)
 
-    change = (ctl - ctl_lag) / ctl_lag.replace(0, float("nan"))
+    # absolute 7-day change; the relative change (x - x_lag) / x_lag used for the
+    # submission explodes after training breaks (x_lag ~ 0)
+    change = ctl - ctl_lag
 
     return change.fillna(0)
 
@@ -157,7 +159,9 @@ def data_atl_change(data: Data, decay: int):
 
     atl_lag = atl.shift(7)
 
-    change = (atl - atl_lag) / atl_lag.replace(0, float("nan"))
+    # absolute 7-day change; the relative change (x - x_lag) / x_lag used for the
+    # submission explodes after training breaks (x_lag ~ 0)
+    change = atl - atl_lag
 
     return change.fillna(0)
 
@@ -446,7 +450,9 @@ def data_cil_change(data: Data, decay: int):
 
     cil_lag = cil.shift(7)
 
-    change = (cil - cil_lag) / cil_lag.replace(0, float("nan"))
+    # absolute 7-day change; the relative change (x - x_lag) / x_lag used for the
+    # submission explodes after training breaks (x_lag ~ 0)
+    change = cil - cil_lag
 
     return change.fillna(0)
 
@@ -576,9 +582,7 @@ def update_output(
         if isinstance(regression_model, (RandomForestRegressor, XGBRegressor)):
             explainer = shap.TreeExplainer(regression_model)
             shap_vals = explainer.shap_values(X_test)
-        elif isinstance(regression_model, ClippedLasso) or isinstance(
-            regression_model, ClippedLinearRegression
-        ):
+        elif isinstance(regression_model, (Lasso, LinearRegression)):
             explainer = shap.LinearExplainer(regression_model, X_train)
             shap_vals = explainer.shap_values(X_test)
 
@@ -597,7 +601,7 @@ def lasso_model(model: Model, X: pd.DataFrame, y: pd.Series) -> dict[str, Any]:
     progress_bar = ChargingBar("Fitting Lasso", max=model.cross_validation_k)
 
     for i, dates in enumerate(
-        cross_validation_dates(dates=model._dates, k=model.cross_validation_k)
+        cross_validation_dates(dates=X.index, k=model.cross_validation_k)
     ):
         train_dates, test_dates = dates
         X_train, X_test = (
@@ -626,12 +630,13 @@ def lasso_model(model: Model, X: pd.DataFrame, y: pd.Series) -> dict[str, Any]:
         )
 
         alpha = model.model_params[i].get("alpha")
+        # Plain Lasso, as used in the prescriptive step. ClippedLasso clipped each
+        # prediction to median +- 2 MAD of all predictions in the same batch, so a
+        # test-day prediction depended on the other (future) test days.
         if alpha == 0.0:
-            regression_model = ClippedLinearRegression()
+            regression_model = LinearRegression()
         else:
-            regression_model = ClippedLasso(
-                alpha=alpha, max_iter=10000, random_state=23
-            )
+            regression_model = Lasso(alpha=alpha, max_iter=10000, random_state=23)
 
         model_output = update_output(
             model_output,
@@ -665,7 +670,7 @@ def random_forest_model(model: Model, X: pd.DataFrame, y: pd.Series) -> dict[str
     progress_bar = ChargingBar("Fitting Random Forest", max=model.cross_validation_k)
 
     for i, dates in enumerate(
-        cross_validation_dates(dates=model._dates, k=model.cross_validation_k)
+        cross_validation_dates(dates=X.index, k=model.cross_validation_k)
     ):
         train_dates, test_dates = dates
         X_train, X_test = (
@@ -737,7 +742,7 @@ def xgboost_model(model: Model, X: pd.DataFrame, y: pd.Series) -> dict[str, Any]
     progress_bar = ChargingBar("Fitting XGBoost", max=model.cross_validation_k)
 
     for i, dates in enumerate(
-        cross_validation_dates(dates=model._dates, k=model.cross_validation_k)
+        cross_validation_dates(dates=X.index, k=model.cross_validation_k)
     ):
         train_dates, test_dates = dates
         X_train, X_test = (
@@ -835,7 +840,7 @@ def raffle_model(
     progress_bar = ChargingBar("Fitting RaFFLE", max=model.cross_validation_k)
 
     for i, dates in enumerate(
-        cross_validation_dates(dates=model._dates, k=model.cross_validation_k)
+        cross_validation_dates(dates=X.index, k=model.cross_validation_k)
     ):
         train_dates, test_dates = dates
         X_train, X_test = (
@@ -939,7 +944,7 @@ def tune_lasso(
         X_train_scaled = scaler.fit_transform(X_train)
 
         grid_search = GridSearchCV(
-            ClippedLasso(max_iter=10000, random_state=23),
+            Lasso(max_iter=10000, random_state=23),
             param_space,
             scoring="neg_mean_absolute_error",
             refit=True,
@@ -1308,18 +1313,7 @@ class Model:
 
         data.index = pd.to_datetime(data.index)
 
-        # filter out extreme values, based on past 28 days
-        def clip(value, min, max):
-            return max if value > max else min if value < min else value
-
-        for i in range(14, len(data)):
-            min_value_up_to_now = data.iloc[min(0, i - 28) : i - 1].dropna().min()
-            max_value_up_to_now = data.iloc[min(0, i - 28) : i - 1].dropna().max()
-
-            min_threshold = min_value_up_to_now - 10
-            max_threshold = max_value_up_to_now + 10
-            data.iloc[i] = clip(data.iloc[i], min=min_threshold, max=max_threshold)
-
+        # no clipping (dropped in the revision: it altered <= 1% of values, r = 1.000)
         return data
 
     def set_date_range(self) -> None:
@@ -1505,7 +1499,14 @@ def evaluate(model: Model, save: bool = False) -> None:
     if not save:
         return None
 
-    dir_path = Path(f"models/{model.model_name}/{model.athlete_id}")
+    if results["features"].shape[1] < 12:
+        dir_path = Path(f"models/{model.model_name}_low_features/{model.athlete_id}")
+        if results["features"].shape[1] == 1:
+            dir_path = Path(
+                f"models/{model.model_name}_{results['features'].columns[0]}/{model.athlete_id}"
+            )
+    else:
+        dir_path = Path(f"models/{model.model_name}/{model.athlete_id}")
     dir_path.mkdir(parents=True, exist_ok=True)
     plt.savefig(dir_path / "kfold_predictions.png")
     params = param_getter[model.model_name](model.model_params)

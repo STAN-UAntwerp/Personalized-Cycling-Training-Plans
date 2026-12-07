@@ -37,7 +37,218 @@ class Workout:
     def compute_moving_time(self):
         return self.data_frame.shape[0]
 
-    def all_efforts(self):
+    def steady_efforts(
+        self,
+        window_size=60,
+        hr_variability_threshold=5,
+        min_duration=300,
+        drop_power_zero=False,
+    ):
+        """
+        Detect steady state efforts based on heart rate stability.
+
+        Parameters:
+        -----------
+        window_size : int
+            Size of the rolling window in seconds (default: 60)
+        hr_variability_threshold : float
+            Maximum allowed standard deviation in heart rate for steady state (default: 5 bpm)
+        min_duration : int
+            Minimum duration in seconds for a valid steady state effort (default: 180 seconds / 3 minutes)
+
+        Returns:
+        --------
+        list of dict
+            Each dict contains:
+            - 'start_time': start timestamp of steady state period
+            - 'end_time': end timestamp of steady state period
+            - 'duration': duration in seconds
+            - 'avg_hr': average heart rate during the period
+            - 'hr_std': standard deviation of heart rate during the period
+            - 'avg_power': average power during the period (if available)
+        """
+        if self.data_frame.empty or "heart_rate" not in self.data_frame.columns:
+            return []
+
+        heart_rate_values = self.data_frame["heart_rate"].dropna().copy()
+        df = self.data_frame.loc[heart_rate_values.index]
+
+        if len(heart_rate_values) < min_duration:
+            return []
+
+        # Calculate rolling standard deviation of heart rate
+        heart_rate_rolling = heart_rate_values.rolling(window=window_size).std()
+
+        is_steady = heart_rate_rolling <= hr_variability_threshold
+
+        # Find continuous steady state periods
+        steady_state_efforts = []
+        in_steady_state = False
+        start_idx = None
+
+        for i in range(len(heart_rate_values)):
+            if i >= 3600:  # limit to first hour
+                break
+            if is_steady.iloc[i] and not in_steady_state:
+                # Start of a new steady state period
+                in_steady_state = True
+                start_idx = i
+            elif not is_steady.iloc[i] and in_steady_state:
+                # End of a steady state period
+                in_steady_state = False
+                end_idx = i - 1
+
+                # Calculate duration and check if it meets minimum duration
+                start_time = heart_rate_values.index[start_idx]
+                end_time = heart_rate_values.index[end_idx]
+                moving_duration = end_idx - start_idx + 1
+
+                if moving_duration >= min_duration:
+                    if drop_power_zero and "power" in df.columns:
+                        power_segment = df["power"].iloc[start_idx : end_idx + 1]
+                        power_segment = power_segment.dropna()[power_segment > 0]
+                        avg_power = (
+                            power_segment.mean() if not power_segment.empty else None
+                        )
+                    else:
+                        avg_power = (
+                            df["power"].iloc[start_idx : end_idx + 1].mean()
+                            if "power" in df.columns
+                            else None
+                        )
+                    if avg_power is None:
+                        continue
+                    if (
+                        avg_power < 50 or avg_power > 500
+                    ):  # filter out unrealistic power values
+                        continue
+                    segment = df.iloc[start_idx : end_idx + 1]
+                    effort = {
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "duration": moving_duration,
+                        "avg_hr": segment["heart_rate"].mean(),
+                        "hr_std": segment["heart_rate"].std(),
+                        "avg_power": avg_power,
+                        "max_altitude": (
+                            segment["altitude"].max()
+                            if "altitude" in df.columns
+                            else 0.0
+                        ),
+                    }
+                    steady_state_efforts.append(effort)
+
+        # Check if we ended while still in a steady state period
+        if in_steady_state:
+            end_idx = len(heart_rate_values) - 1 if i < 3600 else i - 1
+            start_time = heart_rate_values.index[start_idx]
+            end_time = heart_rate_values.index[end_idx]
+            moving_duration = end_idx - start_idx + 1
+
+            if moving_duration >= min_duration:
+                segment = df.iloc[start_idx : end_idx + 1]
+                avg_power = (
+                    segment["power"].mean() if "power" in segment.columns else None
+                )
+                if avg_power is None:
+                    return steady_state_efforts
+                if (
+                    avg_power < 50 or avg_power > 500
+                ):  # filter out unrealistic power values
+                    return steady_state_efforts
+                else:
+                    effort = {
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "duration": moving_duration,
+                        "avg_hr": segment["heart_rate"].mean(),
+                        "hr_std": segment["heart_rate"].std(),
+                        "avg_power": (
+                            segment["power"].mean()
+                            if "power" in segment.columns
+                            else None
+                        ),
+                        "max_altitude": (
+                            segment["altitude"].max()
+                            if "altitude" in segment.columns
+                            else 0.0
+                        ),
+                    }
+                    steady_state_efforts.append(effort)
+
+        return steady_state_efforts
+
+    def all_efforts(
+        self,
+        start_minute: int = 5,
+        end_minute: int = 60,
+        power_window: int = 60,
+        min_samples: int = 30,
+        power_lag: int = 0,
+    ):
+        """
+        One-minute (HR, power) efforts between `start_minute` and `end_minute` of
+        moving time, as described in Section 2.1 of the paper.
+
+        Recordings are 1 Hz with pauses removed, so row k of the data frame is
+        second k of moving time. For every minute m in [start_minute, end_minute)
+        the mean heart rate and the mean of the trailing `power_window`-second
+        rolling average power over the *same* rows are returned. Heart-rate
+        values <= 0 (sensor dropouts) are treated as missing; a minute is kept
+        when it has at least `min_samples` valid HR and power samples.
+        `power_lag` > 0 (sensitivity analysis only) pairs the HR of second k with the
+        rolling power of second k - power_lag, i.e. an extra delay of the HR response.
+        """
+        df = self.data_frame
+        if df.empty or "heart_rate" not in df.columns or "power" not in df.columns:
+            return []
+        n = df.shape[0]
+        first_row = start_minute * 60
+        if n < first_row + min_samples:
+            return []
+
+        heart_rate = df["heart_rate"].to_numpy(dtype=float, copy=True)
+        heart_rate[heart_rate <= 0] = np.nan
+        power_rolling = (
+            df["power"]
+            .astype(float)
+            .reset_index(drop=True)
+            .rolling(window=power_window, min_periods=power_window // 2)
+            .mean()
+            .to_numpy()
+        )
+        if power_lag > 0:
+            power_rolling = np.concatenate([np.full(power_lag, np.nan), power_rolling[:-power_lag]])
+
+        efforts = []
+        for minute in range(start_minute, end_minute):
+            a, b = minute * 60, min((minute + 1) * 60, n)
+            if b - a < min_samples:
+                break
+            hr_minute = heart_rate[a:b]
+            power_minute = power_rolling[a:b]
+            valid = ~np.isnan(hr_minute) & ~np.isnan(power_minute)
+            if valid.sum() < min_samples:
+                continue
+            efforts.append(
+                {
+                    "date": self.date,
+                    "minute": minute,
+                    "heart_rate": float(hr_minute[valid].mean()),
+                    "power": float(power_minute[valid].mean()),
+                }
+            )
+        return efforts
+
+    def all_efforts_legacy(self):
+        """
+        Effort extraction used for the originally submitted manuscript. Kept only
+        to reproduce the submitted results. It contains an alignment error: HR is
+        taken from wall-clock minutes starting at row 300 (5 min of moving time),
+        but power is sliced by position from a series that starts at the first
+        sample of the workout. Effort i therefore pairs HR of minute ~i+5 with
+        power of minute ~i (warm-up power included). Use `all_efforts` instead.
+        """
         if self.data_frame.empty:
             return []
         if (
@@ -49,8 +260,11 @@ class Workout:
             return []
 
         start_timestamp = self.data_frame.index[5 * 60]  # skip first 5 minutes
+        # only the first 55 min (wall clock) of the resampled series are used below;
+        # truncating first gives identical values but bounded memory
         power_rolling = (
             self.data_frame["power"]
+            .loc[: self.data_frame.index[0] + timedelta(seconds=55 * 60)]
             .resample("s")
             .mean()
             .rolling(window=60, min_periods=30)
@@ -160,6 +374,81 @@ class Workout:
         }
 
 
+class Feature:
+    # Class that quickly computes time series of TSS, duration, normalized power and mean power from a list of workouts as pandas Series.
+
+    def __init__(
+        self,
+        athlete: Athlete,
+        workouts: list[Workout],
+        duration: np.ndarray = None,  # optionally add future duration values
+        intensity: np.ndarray = None,  # optionally add future intensity values
+        variability: np.ndarray = None,  # optionally add future variability values
+    ):
+        self.athlete = athlete
+        workouts.sort(key=lambda w: w.date)
+        self.workouts = workouts
+
+        start_date = workouts[0].date
+        end_date = workouts[-1].date
+
+        self.tss_series = pd.Series(
+            0.0, dtype=float, index=pd.date_range(start=start_date, end=end_date)
+        )
+        self.duration_series = pd.Series(
+            0.0, dtype=float, index=pd.date_range(start=start_date, end=end_date)
+        )
+        self.normalized_power_series = pd.Series(
+            0.0, dtype=float, index=pd.date_range(start=start_date, end=end_date)
+        )
+        self.average_power_series = pd.Series(
+            0.0, dtype=float, index=pd.date_range(start=start_date, end=end_date)
+        )
+
+        for workout in workouts:
+            moving_time = workout.data_frame.shape[0] / 3600
+            self.tss_series[pd.Timestamp(workout.date)] += workout.compute_tss(
+                ftp=self.athlete.ftp
+            )
+            self.duration_series[pd.Timestamp(workout.date)] += moving_time
+            self.normalized_power_series[pd.Timestamp(workout.date)] += (
+                workout.compute_normalized_power() * moving_time
+            )
+            self.average_power_series[pd.Timestamp(workout.date)] += (
+                workout.data_frame["power"].mean() * moving_time
+            )
+
+        self.normalized_power_series /= self.duration_series.replace(0, float("nan"))
+        self.average_power_series /= self.duration_series.replace(0, float("nan"))
+
+        def extend_series(series, future_values):
+            future_dates = pd.date_range(
+                start=end_date + timedelta(days=1),
+                periods=len(future_values),
+            )
+            future_series = pd.Series(future_values, dtype=float, index=future_dates)
+            return pd.concat([series, future_series])
+
+        if duration is not None:
+            self.duration_series = extend_series(self.duration_series, duration)
+            if intensity is not None:
+                tss_future = 100 * intensity**2 * duration
+                self.tss_series = extend_series(self.tss_series, tss_future)
+                normalized_power_future = intensity * self.athlete.ftp
+                self.normalized_power_series = extend_series(
+                    self.normalized_power_series, normalized_power_future
+                )
+                if variability is not None:
+                    average_power_future = normalized_power_future / variability
+                    self.average_power_series = extend_series(
+                        self.average_power_series, average_power_future
+                    )
+
+    def compute_variability_index(self):
+        variability_series = self.normalized_power_series / self.average_power_series
+        return variability_series
+
+
 def _fit_data(data) -> pd.DataFrame:
     records = []
     for record in data.get_messages("record"):
@@ -183,6 +472,8 @@ def parse_fit_files(directory_path, write_csv=False):
         Path to the directory containing .fit files.
     write_csv : bool
         Whether to write the processed data to CSV files (default: False).
+    cadence : bool
+        Whether to include cadence data (default: False).
     Returns:
     --------
     list of Workout
@@ -206,6 +497,7 @@ def parse_fit_files(directory_path, write_csv=False):
 
 
 def load_workouts_from_csv(directory_path, workout_progress_bar=None):
+    # workouts = []
     directory_path = os.fsencode(directory_path)
     for filename in os.listdir(directory_path):
         if filename.decode().endswith(".csv"):
@@ -214,34 +506,62 @@ def load_workouts_from_csv(directory_path, workout_progress_bar=None):
             yield Workout(df)
         if workout_progress_bar:
             workout_progress_bar.next()
+    # return workouts
 
 
-def plot_efforts(workouts, athlete_id):
+def plot_steady_state_efforts(workouts, athlete_id):
     """
-    Plot efforts from a list of Workout objects.
+    Plot steady-state efforts from a list of Workout objects.
 
     Parameters:
     -----------
     workouts : list of Workout
         List of Workout objects to analyze and plot.
     """
-    efforts_all = []
+    steady_efforts_all = []
     for workout in workouts:
-        efforts = workout.all_efforts()
-        efforts_all.extend(efforts)
+        # Detect steady state efforts
+        steady_efforts = workout.steady_efforts(
+            window_size=60,  # 60-second rolling window
+            hr_variability_threshold=5,  # Max 5 bpm standard deviation
+            min_duration=300,  # Minimum 5 minutes duration
+        )
+
+        # Store efforts with their associated workout date
+        for effort in steady_efforts:
+            effort["workout_date"] = workout.date
+
+        steady_efforts_all.append(steady_efforts)
+
+    steady_efforts_all = [
+        effort for sublist in steady_efforts_all for effort in sublist
+    ]
 
     plot_x = []
     plot_y = []
+    high_altitude_x = []
+    high_altitude_y = []
+    sizes = []
+    high_altitude_sizes = []
     dates = []
-    for effort in efforts_all:
+    for effort in steady_efforts_all:
         if (
-            effort["power"] is not None
-            and not pd.isna(effort["power"])
-            and effort["heart_rate"] > 50
+            effort["avg_power"] is not None
+            and not pd.isna(effort["avg_power"])
+            and effort["avg_hr"] > 50
         ):
-            plot_x.append(effort["heart_rate"])
-            plot_y.append(effort["power"])
-            dates.append(effort["date"])
+            if (
+                effort["max_altitude"] is not None
+                and not pd.isna(effort["max_altitude"])
+                and effort["max_altitude"] > 1000
+            ):
+                high_altitude_x.append(effort["avg_hr"])
+                high_altitude_y.append(effort["avg_power"])
+                high_altitude_sizes.append(effort["duration"] / 15)
+            plot_x.append(effort["avg_hr"])
+            plot_y.append(effort["avg_power"])
+            sizes.append(effort["duration"] / 10)
+            dates.append(effort["workout_date"])
 
     import matplotlib.dates as mdates
     import matplotlib.pyplot as plt
@@ -250,10 +570,21 @@ def plot_efforts(workouts, athlete_id):
     date_nums = mdates.date2num(dates)
 
     plt.figure(figsize=(12, 6))
-    plot = plt.scatter(plot_x, plot_y, alpha=0.6, c=date_nums, cmap="viridis")
+    plot = plt.scatter(plot_x, plot_y, s=sizes, alpha=0.6, c=date_nums, cmap="viridis")
+    if high_altitude_x and high_altitude_y:
+        plt.scatter(
+            high_altitude_x,
+            high_altitude_y,
+            s=high_altitude_sizes,
+            alpha=0.6,
+            c="red",
+            label="High altitude (>1000m)",
+        )
     plt.xlabel("Average Heart Rate (bpm)")
     plt.ylabel("Average Power (watts)")
-    plt.title(f"Efforts: Avg Heart Rate vs Avg Power (Athlete: {athlete_id})")
+    plt.title(
+        f"Steady State Efforts: Avg Heart Rate vs Avg Power (Athlete: {athlete_id})"
+    )
 
     # Add colorbar for dates
     cbar = plt.colorbar(plot, label="Workout Date")
@@ -261,6 +592,23 @@ def plot_efforts(workouts, athlete_id):
     # Format colorbar to show dates
     cbar.ax.yaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
     cbar.ax.yaxis.set_major_locator(mdates.MonthLocator(interval=1))
+
+    # Add legend for marker sizes (duration)
+    # Create dummy scatter points with representative sizes
+    duration_markers = [300, 600, 1800]  # 5 min, 10 min, 30 min in seconds
+    labels = ["5 min", "10 min", "30 min"]
+
+    legend_elements = [
+        plt.scatter([], [], s=d / 10, c="gray", alpha=0.6, label=label)
+        for d, label in zip(duration_markers, labels)
+    ]
+
+    plt.legend(
+        handles=legend_elements,
+        title="Effort Duration",
+        loc="upper left",
+        framealpha=0.9,
+    )
 
     plt.grid(True, alpha=0.3)
     plt.tight_layout()

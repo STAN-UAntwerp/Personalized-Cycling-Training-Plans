@@ -1,5 +1,14 @@
 .venv
 __pycache__
 
-.python-version
 .vscode
+
+# data and outputs (not part of the repository)
+data/
+cache/
+FTP_investigation/
+graphs/
+figures/
+results_revision/
+athletes.csv
+athlete_settings_new.json

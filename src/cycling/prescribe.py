@@ -1,5 +1,5 @@
 from __future__ import annotations
-from datetime import datetime
+from datetime import datetime, time
 import json
 
 import pandas as pd
@@ -24,6 +24,7 @@ except ImportError:
     RaFFLE = None
 
 from data import load_workouts_from_csv
+from pipeline import polarisation_index
 
 import sys
 from pathlib import Path
@@ -131,6 +132,27 @@ def polarisation_func(time_in_zone: np.ndarray, window: int) -> np.ndarray:
     return polarisation
 
 
+def _polarisation_index_fast(zones: np.ndarray, window: int) -> np.ndarray:
+    """NumPy version of pipeline.polarisation_index(...).fillna(0) (identical values,
+    including the edge cases), used inside the optimization loop for speed."""
+    csum = np.vstack([np.zeros((1, 3)), np.cumsum(zones, axis=0)])
+    idx = np.arange(1, len(zones) + 1)
+    sums = csum[idx] - csum[np.maximum(idx - window, 0)]
+    total = sums.sum(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        p = np.where(total[:, None] > 0, sums / total[:, None], 0.0)
+        z1, z2, z3 = p[:, 0], p[:, 1], p[:, 2]
+
+        def log_part(arg):
+            out = np.log10(arg)
+            return np.where(np.isfinite(out), out, 0.0)
+
+        pi = np.where(z2 == 0, 2 + log_part(z1 * (z3 - 0.01) / 0.01), 2 + log_part(z1 * z3 / z2))
+    pi = np.where(z3 == 0, 0.0, pi)
+    pi = np.where(z1 < z3, 0.0, pi)  # undefined -> 0, as fillna(0)
+    return pi
+
+
 @dataclass
 class Athlete:
     id: str
@@ -148,6 +170,17 @@ class Athlete:
         tss_series = pd.Series(self.data["tss"])
         tss_rolling = tss_series.rolling(window=21, min_periods=1).sum()
         return np.percentile(tss_rolling, 90) * 1.1
+
+    def set_data_from_daily(self, daily: pd.DataFrame, last_date) -> None:
+        """History up to and including `last_date` (the day before the plan starts)
+        from the daily summaries of pipeline.daily_training (same TSS and time in
+        zone as used for the model features). Time in zone is stored in seconds."""
+        d = daily.loc[:last_date]
+        self.data = {
+            "tss": d["tss"].to_numpy(),
+            "durations": d["duration"].to_numpy(),
+            "time_in_zone": d[["z1", "z2", "z3"]].to_numpy() * 3600,
+        }
 
     def set_data_from_workouts(self, start_date: datetime, end_date: datetime) -> None:
         workout_data = list(load_workouts_from_csv(f"data/opendata_{self.id}_clipped"))
@@ -330,6 +363,14 @@ class ParametrizedPlanner:
         )
         self.rest_days = rest_days if rest_days else []
         self.target = target
+        self.reference = 0.0  # see _objective_function (metric target)
+        # second review round (all defaults keep the original behaviour):
+        self.duration_seed = 0  # seed offset of the sampled daily durations
+        self.range_lo = None  # if set (Series per feature), plans that leave the range
+        self.range_hi = None  # [range_lo, range_hi] are penalized (metric target)
+        self.range_penalty = 1000.0  # W per unit of violation relative to the range width
+        self.tsb_decays = (45, 15)  # time constants of TSB = CTL - ATL
+        self.tsb_start = None  # (CTL, ATL) on the first plan day if other constants are used
 
     def _optimize_intensities_for_durations(
         self,
@@ -373,26 +414,37 @@ class ParametrizedPlanner:
                 - target_intensity_week
             )
 
+        order = np.argsort(daily_durations_positive)
+
         def objective(intensities: np.ndarray) -> float:
-            sorted_indices_duration = np.argsort(daily_durations_positive)
-            sorted_intensities = intensities[sorted_indices_duration]
+            # penalty when a longer workout is more intense than a shorter one
+            drops = np.diff(intensities[order])
+            return float(np.sum(np.minimum(drops, 0.0) ** 2))
 
-            penalty = 0.0
-            for i in range(1, len(sorted_intensities)):
-                if sorted_intensities[i] < sorted_intensities[i - 1]:
-                    penalty += (sorted_intensities[i - 1] - sorted_intensities[i]) ** 2
+        # exact gradients of the penalty and the (linear) constraint; same problem and
+        # solution as with SLSQP's finite differences, but much faster
+        def objective_gradient(intensities: np.ndarray) -> np.ndarray:
+            drops = np.minimum(np.diff(intensities[order]), 0.0)
+            grad_sorted = np.zeros(len(order))
+            grad_sorted[1:] += 2 * drops
+            grad_sorted[:-1] -= 2 * drops
+            grad = np.empty(len(order))
+            grad[order] = grad_sorted
+            return grad
 
-            return penalty
+        constraint_gradient = daily_durations_positive / daily_durations_positive.sum()
 
         result = minimize(
             objective,
             initial_intensities,
+            jac=objective_gradient,
             bounds=bounds,
             method="SLSQP",
             constraints=[
                 {
                     "type": "eq",
                     "fun": weighted_average_constraint,
+                    "jac": lambda _: constraint_gradient,
                 }
             ],
             options={
@@ -420,7 +472,7 @@ class ParametrizedPlanner:
         previous_week_tss = (
             plan.tss[week_index * 7 - 7 : week_index * 7].sum()
             if week_index > 0
-            else self.features["ctl_45"].loc[self.dates[0] - pd.Timedelta(1, "D")] * 7
+            else self.features["ctl_45"].loc[self.dates[0]] * 7  # CTL on the day before the plan
         )
         this_week_tss = min(
             previous_week_tss * (1 + load_increase[week_index]),
@@ -457,7 +509,7 @@ class ParametrizedPlanner:
 
         # Generate daily durations with variability
         # Use seeded random state for deterministic behavior during optimization
-        rng = np.random.RandomState(week_index)  # Deterministic based on week
+        rng = np.random.RandomState(week_index + 1000 * self.duration_seed)  # deterministic per week
         daily_durations_minutes = rng.normal(
             loc=duration_minutes_mean,
             scale=duration_standard_deviation[week_index]
@@ -527,254 +579,60 @@ class ParametrizedPlanner:
 
         return plan
 
-    def _extend_feature_column(
-        self,
-        col: str,
-        X_new: pd.DataFrame,
-        combined_tss: np.ndarray,
-        combined_durations: np.ndarray,
-        combined_intensities: np.ndarray,
-        combined_time_in_zone: np.ndarray,
-        plan: Plan,
-    ) -> None:
-        """
-        Extend a single feature column using combined historical + new data.
+    def _load_on_plan_dates(self, base_col: str, daily_input: np.ndarray, decay: int) -> np.ndarray:
+        """Exponentially weighted load (CTL/ATL/CIL/CDL/ADL) on the plan dates.
+        As in model training, the feature on date d uses training up to d-1, so the
+        planned training of day i enters the feature from day i+1 on."""
+        start = self.features[base_col].loc[pd.Timestamp(self.dates[0])]  # up to dates[0]-1
+        exp = np.exp(-1 / decay)
+        values = np.empty(len(daily_input))
+        values[0] = start
+        load = start
+        for i in range(len(daily_input) - 1):
+            load = daily_input[i] * (1 - exp) + load * exp
+            values[i + 1] = load
+        return values
 
-        Args:
-            col: Feature column name
-            X_new: DataFrame to fill
-            combined_*: Full arrays including historical + new data
-            new_data_start_idx: Index where new data begins in combined arrays
-        """
-        new_data_start_idx = -X_new.shape[0]
-        plan_tss = plan.tss
-        plan_intensities = combined_intensities[new_data_start_idx:]
-        plan_durations = plan.duration
+    def _change_on_plan_dates(self, base_col: str, values: np.ndarray) -> np.ndarray:
+        """Absolute 7-day change of a load feature on the plan dates (as in model.py)."""
+        history = self.features[base_col].loc[: pd.Timestamp(self.dates[0]) - pd.Timedelta(days=1)]
+        full = np.concatenate([history.to_numpy(), values])
+        return values - full[-len(values) - 7 : -7]
 
-        match col.split("_")[0]:
-            case "ctl":
-                if col == "ctl_change_45":
-                    last_hist_ctl = self.features["ctl_45"].loc[
-                        pd.Timestamp(self.dates[0])
-                    ]
-                else:
-                    last_hist_ctl = self.features[col].loc[pd.Timestamp(self.dates[0])]
-                new_ctl = np.zeros(len(plan_tss))
-                exp = np.exp(-1 / int(col.split("_")[-1]))
-                new_ctl[0] = plan_tss[0] * (1 - exp) + last_hist_ctl * exp
-                for i in range(1, len(plan_tss)):
-                    new_ctl[i] = plan_tss[i] * (1 - exp) + new_ctl[i - 1] * exp
-                if col == "ctl_change_45":
-                    shifted_ctl = np.concatenate(
-                        [
-                            self.features["ctl_45"].loc[: pd.Timestamp(self.dates[0])],
-                            new_ctl[:-7],
-                        ]
-                    )[-len(new_ctl) :]
-                    X_new[col] = (new_ctl - shifted_ctl) / shifted_ctl
-                else:
-                    X_new[col] = new_ctl
-
-            case "atl":
-                if col == "atl_change_15":
-                    last_hist_atl = self.features["atl_15"].loc[
-                        pd.Timestamp(self.dates[0])
-                    ]
-                else:
-                    last_hist_atl = self.features[col].loc[pd.Timestamp(self.dates[0])]
-                new_atl = np.zeros(len(plan_tss))
-                exp = np.exp(-1 / int(col.split("_")[-1]))
-                new_atl[0] = plan_tss[0] * (1 - exp) + last_hist_atl * exp
-                for i in range(1, len(plan_tss)):
-                    new_atl[i] = plan_tss[i] * (1 - exp) + new_atl[i - 1] * exp
-                if col == "atl_change_15":
-                    shifted_atl = np.concatenate(
-                        [
-                            self.features["atl_15"].loc[: pd.Timestamp(self.dates[0])],
-                            new_atl[:-7],
-                        ]
-                    )[-len(new_atl) :]
-                    X_new[col] = (new_atl - shifted_atl) / shifted_atl
-                else:
-                    X_new[col] = new_atl
-
-            case "cdl":
-                last_hist_cdl = self.features[col].loc[
-                    pd.Timestamp(self.dates[0]) - pd.Timedelta(days=1)
-                ]
-                new_cdl = np.zeros(len(plan_tss))
-                exp = np.exp(-1 / int(col.split("_")[-1]))
-                plan_durations_minutes = plan_durations * 60
-                new_cdl[0] = plan_durations_minutes[0] * (1 - exp) + last_hist_cdl * exp
-                for i in range(1, len(plan_durations_minutes)):
-                    new_cdl[i] = (
-                        plan_durations_minutes[i] * (1 - exp) + new_cdl[i - 1] * exp
-                    )
-                X_new[col] = new_cdl
-
-            case "adl":
-                last_hist_adl = self.features[col].loc[
-                    pd.Timestamp(self.dates[0]) - pd.Timedelta(days=1)
-                ]
-                new_adl = np.zeros(len(plan_tss))
-                exp = np.exp(-1 / int(col.split("_")[-1]))
-                plan_durations_minutes = plan_durations * 60
-                new_adl[0] = plan_durations_minutes[0] * (1 - exp) + last_hist_adl * exp
-                for i in range(1, len(plan_durations_minutes)):
-                    new_adl[i] = (
-                        plan_durations_minutes[i] * (1 - exp) + new_adl[i - 1] * exp
-                    )
-                X_new[col] = new_adl
-
-            case "tss":
-                param = col.split("_")[-1]
-                if param[:3] == "lag":
-                    lag = int(param.split("lag")[-1])
-                    # Fix: properly handle lag indexing to include all necessary values
-                    if lag > 0:
-                        X_new[col] = combined_tss[
-                            new_data_start_idx - lag : len(combined_tss) - lag
-                        ]
-                    else:
-                        X_new[col] = combined_tss[new_data_start_idx:]
-                else:
-                    window = int(col.split("_")[-1])
-                    convolved = np.convolve(
-                        combined_tss, np.ones(window) / window, mode="valid"
-                    )
-                    X_new[col] = convolved[new_data_start_idx:]
-
-            case "durations":
-                window = int(col.split("_")[-1])
-                convolved = np.convolve(
-                    combined_durations, np.ones(window) / window, mode="valid"
-                )
-                X_new[col] = convolved[new_data_start_idx:]
-
-            case "hourly_tss":
-                window = int(col.split("_")[-1])
-                hourly_tss = 100 * combined_intensities**2
-                rolling = (
-                    pd.Series(hourly_tss)
-                    .rolling(window=window, min_periods=1)
-                    .mean()
-                    .to_numpy()
-                )
-                X_new[col] = rolling[new_data_start_idx:]
-
-            case "normalized_power":
-                window = int(col.split("_")[-1])
-                normalized_power = combined_intensities * self.athlete.ftp
-                rolling = (
-                    pd.Series(normalized_power)
-                    .rolling(window=window, min_periods=1)
-                    .mean()
-                    .to_numpy()
-                )
-                X_new[col] = rolling[new_data_start_idx:]
-
-            case "cil":
-                if col == "cil_change_45":
-                    last_hist_cil = self.features["cil_45"].loc[
-                        pd.Timestamp(self.dates[0])
-                    ]
-                else:
-                    last_hist_cil = self.features[col].loc[pd.Timestamp(self.dates[0])]
-                plan_intensities_clean = np.nan_to_num(plan_intensities, nan=0.0)
-                new_cil = np.zeros(len(plan_intensities_clean))
-                exp = np.exp(-1 / int(col.split("_")[-1]))
-                new_cil[0] = (
-                    1000 * plan_intensities_clean[0] * (1 - exp) + last_hist_cil * exp
-                )
-                for i in range(1, len(plan_intensities_clean)):
-                    new_cil[i] = (
-                        1000 * plan_intensities_clean[i] * (1 - exp)
-                        + new_cil[i - 1] * exp
-                    )
-                if col == "cil_change_45":
-                    shifted_cil = np.concatenate(
-                        [
-                            self.features["cil_45"].loc[: pd.Timestamp(self.dates[0])],
-                            new_cil[:-7],
-                        ]
-                    )[-len(new_cil) :]
-                    X_new[col] = (new_cil - shifted_cil) / shifted_cil
-                else:
-                    X_new[col] = new_cil
-
-            case "polarisation":
-                window = int(col.split("_")[-1])
-                X_new[col] = polarisation_func(combined_time_in_zone, window)[
-                    new_data_start_idx:
-                ]
-
-            case _:
-                raise ValueError(f"Unknown feature: {col}")
-
-    def _compute_features(
-        self,
-        plan: Plan,
-    ) -> pd.DataFrame:
+    def _compute_features(self, plan: Plan) -> pd.DataFrame:
+        """Model features on the plan dates, computed from the history before the plan
+        (athlete.data, up to the day before the plan) and the planned training."""
         if len(self.features) == 0:
             raise ValueError("Input DataFrame X is empty.")
+        X_new = pd.DataFrame(index=self.dates, columns=self.features.columns, dtype=float)
 
-        X_new = pd.DataFrame(columns=self.features.columns, index=self.dates)
+        intensity = np.zeros_like(plan.tss)
+        on = plan.duration > 0
+        intensity[on] = np.sqrt(plan.tss[on] / plan.duration[on] / 100)  # IF per day
 
-        hist_tss = self.athlete.data["tss"]
-        hist_durations = self.athlete.data["durations"]
-        hist_intensities = np.full_like(hist_tss, float("nan"))
-        hist_intensities[hist_durations > 0] = np.sqrt(
-            hist_tss[hist_durations > 0] / hist_durations[hist_durations > 0]
-        )
-        hist_time_in_zone = self.athlete.data["time_in_zone"]
+        # planned time in zone (seconds) from the weekly zone proportions
+        plan_zones = np.repeat(plan.time_in_zone[: len(plan.dates) // 7], 7, axis=0)
+        plan_zones = plan_zones * (plan.duration * 3600)[:, None]
+        n_hist = 60  # enough history for the 14- and 28-day polarization index
+        zones = np.concatenate([self.athlete.data["time_in_zone"][-n_hist:], plan_zones])
+        zones = pd.DataFrame(zones, columns=["z1", "z2", "z3"])
 
-        new_intensities = np.full_like(plan.tss, float("nan"))
-        new_intensities[plan.duration > 0] = np.sqrt(
-            plan.tss[plan.duration > 0] / plan.duration[plan.duration > 0] / 100
-        )
-        new_time_in_zone = np.zeros((plan.duration.shape[0], 3))
-        for week_idx in range(len(plan.dates) // 7):
-            plan_week_polarisation = plan.time_in_zone[week_idx]
-            for day_idx in range(7):
-                if plan.duration[week_idx * 7 + day_idx] > 0:
-                    duration_seconds = plan.duration[week_idx * 7 + day_idx] * 3600
-                    new_time_in_zone[week_idx * 7 + day_idx, 0] = (
-                        duration_seconds * plan_week_polarisation[0]
-                    )
-                    new_time_in_zone[week_idx * 7 + day_idx, 1] = (
-                        duration_seconds * plan_week_polarisation[1]
-                    )
-                    new_time_in_zone[week_idx * 7 + day_idx, 2] = (
-                        duration_seconds * plan_week_polarisation[2]
-                    )
-
-        # Combine historical and new data
-        combined_tss = np.concatenate([hist_tss, plan.tss])
-        combined_durations = np.concatenate([hist_durations, plan.duration])
-        combined_intensities = np.concatenate(
-            [
-                hist_intensities,
-                new_intensities,
-            ]
-        )
-        combined_time_in_zone = np.concatenate(
-            [
-                hist_time_in_zone,
-                new_time_in_zone,
-            ],
-        )
-
+        inputs = {"ctl": plan.tss, "atl": plan.tss, "cil": 1000 * intensity,
+                  "cdl": plan.duration * 60, "adl": plan.duration * 60}
         for col in X_new.columns:
-            self._extend_feature_column(
-                col,
-                X_new,
-                combined_tss,
-                combined_durations,
-                combined_intensities,
-                combined_time_in_zone,
-                plan,
-            )
-
+            kind = col.split("_")[0]
+            if kind in inputs:
+                decay = int(col.split("_")[-1])
+                base = f"{kind}_{decay}"
+                values = self._load_on_plan_dates(base, inputs[kind], decay)
+                X_new[col] = self._change_on_plan_dates(base, values) if "change" in col else values
+            elif kind == "polarisation":
+                window = int(col.split("_")[-1])
+                pi = _polarisation_index_fast(zones.to_numpy(), window)
+                # feature on date d uses days up to d-1
+                X_new[col] = pi[n_hist - 1 : n_hist - 1 + len(self.dates)]
+            else:
+                raise ValueError(f"Unknown feature: {col}")
         return X_new
 
     def _objective_function(self) -> Callable[[pd.DataFrame], np.ndarray]:
@@ -782,7 +640,13 @@ class ParametrizedPlanner:
             raise ValueError(f"Unknown target: {self.target}")
 
         def model_function(X: pd.DataFrame, scaler: StandardScaler) -> np.ndarray:
-            return -self.model.predict(scaler.transform(X))[-1]
+            # only the prediction on the last plan day is the objective. It is expressed
+            # relative to `self.reference` (the prediction at the start of the plan): the
+            # optimum is the same, but SciPy's convergence rule (spread of the population
+            # <= tol * |mean objective|) then refers to the predicted change instead of the
+            # absolute power (~200 W), which otherwise stopped the search after a few
+            # generations.
+            return -(self.model.predict(scaler.transform(X.iloc[[-1]]))[-1] - self.reference)
 
         def model_function_fitness_fatigue(
             tss_plan: pd.Series, starting_ctl: float = 0.0, starting_atl: float = 0.0
@@ -827,53 +691,83 @@ class ParametrizedPlanner:
         model_func = self._objective_function()
 
         if self.target == "fitness_fatigue":
-            last_ctl = self.features["ctl_45"].loc[pd.Timestamp(self.dates[0])]
-            last_atl = self.features["atl_15"].loc[pd.Timestamp(self.dates[0])]
-            return model_func(
-                pd.Series(plan.tss), starting_ctl=last_ctl, starting_atl=last_atl
-            )
+            return -self.tsb(plan)
 
         X_new = self._compute_features(plan)
 
-        return model_func(X_new, self.scaler)
+        value = model_func(X_new, self.scaler)
+        if self.range_lo is not None:
+            return value + self.range_penalty * self.range_violation(X_new)
+        return value
 
-    def generate(self) -> Plan:
+    def range_violation(self, X_new: pd.DataFrame) -> float:
+        """Sum over plan days and features of the distance outside [range_lo, range_hi],
+        relative to the width of the range."""
+        width = (self.range_hi - self.range_lo).replace(0, 1.0)
+        below = (self.range_lo - X_new).clip(lower=0) / width
+        above = (X_new - self.range_hi).clip(lower=0) / width
+        return float(below.to_numpy().sum() + above.to_numpy().sum())
 
+    def tsb(self, plan: Plan) -> float:
+        """TSB = CTL - ATL on the last plan day (same day convention as the features),
+        by default with the time constants 45 and 15 of the model features."""
+        if self.tsb_start is None:
+            ctl = self._load_on_plan_dates("ctl_45", plan.tss, 45)[-1]
+            atl = self._load_on_plan_dates("atl_15", plan.tss, 15)[-1]
+            return float(ctl - atl)
+        values = []
+        for start, decay in zip(self.tsb_start, self.tsb_decays):
+            exp, load = np.exp(-1 / decay), start
+            for t in plan.tss[:-1]:  # training up to the day before the last plan day
+                load = t * (1 - exp) + load * exp
+            values.append(load)
+        return float(values[0] - values[1])
+
+    def params_to_plan(self, x: np.ndarray) -> Plan:
         n = len(self.dates) // 7
-
-        bounds_load_increase = [
-            (-0.1, 0.1)
-        ] * n  # look at sources for realistic load increases
-        bounds_duration_hours_std = [(0.5, 2.5)] * n
-        bounds_amount_of_rest_days = [(1.0, 3.99)] * n
-        bounds_polarisation = [
-            (1.0, 2.5)
-        ] * n  # this amounts to zone 3 being between 3.3333% and 20.2039% (zone 1 is fixed at 75%)
-
-        bounds = (
-            bounds_load_increase
-            + bounds_duration_hours_std
-            + bounds_amount_of_rest_days
-            + bounds_polarisation
+        rest_days = np.clip(np.round(x[2 * n : 3 * n]).astype(int), 1, 3)
+        return self._convert_day_params_to_plan(
+            x[:n], x[n : 2 * n], rest_days, x[3 * n : 4 * n]
         )
 
-        print("Starting optimization...")
-
+    def generate(self, seed: int = 0, workers: int = 1) -> Plan:
+        """Differential evolution over the weekly plan parameters (Table 4).
+        Same settings as in the paper (best1bin, maxiter=300, default population and
+        polishing). The submitted runs used workers=-1, which implies deferred
+        updating; we keep deferred updating so that running several athletes in
+        parallel with workers=1 gives the same algorithm. A seed is set for
+        reproducibility."""
+        n = len(self.dates) // 7
+        bounds = (
+            [(-0.1, 0.1)] * n  # load increase
+            + [(0.5, 2.5)] * n  # duration standard deviation (hours)
+            + [(1.0, 3.99)] * n  # rest days (rounded, clipped to 1-3)
+            + [(1.0, 2.5)] * n  # polarization index
+        )
         result = differential_evolution(
             func=self.objective,
             bounds=bounds,
             strategy="best1bin",
             maxiter=300,
-            disp=True,
+            updating="deferred",
+            workers=workers,
+            seed=seed,
         )
-
-        print("Optimization completed.")
-        print(f"Expected performance (W): {-result.fun}")
-        print(f"Optimal parameters:")
-        print("Load Increase per Week:", result.x[:n])
-        print("Duration Std Dev per Week:", result.x[n : 2 * n])
-        print("Amount of Rest Days per Week:", np.round(result.x[2 * n : 3 * n]))
-        print("Polarisation per Week:", result.x[3 * n : 4 * n])
+        plan = self.params_to_plan(result.x)
+        X_plan = self._compute_features(plan)
+        # features of the planned training outside the range seen in the training data
+        lo, hi = self.features.min(), self.features.max()
+        outside = [c for c in X_plan.columns
+                   if (X_plan[c] < lo[c] - 1e-9).any() or (X_plan[c] > hi[c] + 1e-9).any()]
+        self.result = {
+            "x": result.x.tolist(),
+            "n_iterations": int(result.nit),
+            "converged": bool(result.success),
+            "expected_metric": float(self.model.predict(self.scaler.transform(X_plan.iloc[[-1]]))[-1]),
+            "expected_tsb": self.tsb(plan),
+            "features_outside_training_range": outside,
+        }
+        return plan
 
 
 def main(model: str, athlete_id: str, ftp: float = 330, target: str = "metric"):
@@ -1047,7 +941,6 @@ if __name__ == "__main__":
         "lasso": [2, 3, 4, 6, 9, 10, 11, 12, 13, 14, 17, 18],
         "random_forest": [5, 8, 16],
         "raffle": [1, 7, 15],
-        "xgboost": [],
     }
     ATHLETE_ID_PAPER = {
         1: "0066cbd9-2072-472f-8018-2e320f0b2e99",
@@ -1070,6 +963,69 @@ if __name__ == "__main__":
         18: "internal_1",
     }
 
+    # print(
+    #     "Athlete\t Target\t Metric before training plan\t TSB before training plan\t Metric Exp.\t TSB Exp."
+    # )
+    # for athlete, id in ATHLETE_ID_PAPER.items():
+    #     path = Path(f"plans/{id}")
+
+    #     date_before_training_plan = pd.Timestamp(
+    #         ATHLETE_SETTINGS[id]["date_range"][-1]
+    #     ) - pd.Timedelta(weeks=8)
+
+    #     performance_metric = pd.read_csv(
+    #         f"models/lasso/{id}/target.csv", index_col=0, parse_dates=True
+    #     ).squeeze()
+    #     performance_metric_short = performance_metric.loc[
+    #         :date_before_training_plan
+    #     ].copy()
+    #     last_performance = performance_metric_short.iloc[-1]
+
+    #     features = pd.read_csv(
+    #         f"models/lasso/{id}/features.csv", index_col=0, parse_dates=True
+    #     )
+    #     ctl_45 = features["ctl_45"].loc[date_before_training_plan]
+    #     atl_15 = features["atl_15"].loc[date_before_training_plan]
+
+    #     last_tsb = ctl_45 - atl_15
+
+    #     results_metric = path / "metric" / "results.json"
+    #     results_fitness_fatigue = path / "fitness_fatigue" / "results.json"
+    #     with open(results_metric, "r") as f:
+    #         res_metric = json.load(f)
+    #     with open(results_fitness_fatigue, "r") as f:
+    #         res_fitfat = json.load(f)
+    #     print(
+    #         f"{athlete}\t metric\t{last_performance:<.2f}\t{last_tsb:<.2f}\t{res_metric['expected_metric']:<.2f}\t{res_metric['expected_fitfat_performance']:<.2f}"
+    #     )
+    #     print(
+    #         f"\t TSB\t\t\t\t\t\t\t{res_fitfat['expected_metric']:<.2f}\t{res_fitfat['expected_fitfat_performance']:<.2f}"
+    #     )
+    #     regressor = (
+    #         Lasso
+    #         if athlete in MODELS["lasso"]
+    #         else (
+    #             RandomForestRegressor if athlete in MODELS["random_forest"] else RaFFLE
+    #         )
+    #     )
+    #     model_name = (
+    #         "lasso"
+    #         if athlete in MODELS["lasso"]
+    #         else ("random_forest" if athlete in MODELS["random_forest"] else "raffle")
+    #     )
+    #     with open(f"models/{model_name}/{id}/result.json", "r") as f:
+    #         model_results = json.load(f)
+    #     params = model_results["model_params"]
+    #     model = regressor(**params)
+    #     scaler = StandardScaler()
+    #     features = features.reindex(performance_metric.index)
+    #     model.fit(scaler.fit_transform(features), performance_metric)
+    #     last_fit = model.predict(
+    #         scaler.transform(features.loc[[date_before_training_plan]])
+    #     )[0]
+    #     print(last_fit)
+
+    # time.sleep(10)
     import warnings
 
     warnings.filterwarnings("ignore")
@@ -1077,12 +1033,8 @@ if __name__ == "__main__":
         model = (
             "lasso"
             if i in MODELS["lasso"]
-            else (
-                "random_forest"
-                if i in MODELS["random_forest"]
-                else "xgboost" if i in MODELS["xgboost"] else "raffle"
-            )
+            else "random_forest" if i in MODELS["random_forest"] else "raffle"
         )
         ftp = ATHLETE_SETTINGS[id]["calculated_ftp"]
-        for target in ["metric", "fitness_fatigue"]:
+        for target in ["fitness_fatigue", "metric"]:
             main(model=model, athlete_id=id, ftp=ftp, target=target)

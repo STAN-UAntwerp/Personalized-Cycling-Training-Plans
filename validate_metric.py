@@ -6,10 +6,6 @@ from pathlib import Path
 
 from src.cycling.performance import high_intensity_performance
 
-"""
-The data used in this validation is not publicly available.
-"""
-
 QUALITY_ATHLETE_IDS = [
     "V1",
     "V2",
@@ -60,7 +56,7 @@ def intensity_performance(i):
     amount_of_efforts_series.to_csv(filepath / f"{athlete_id}_efforts.csv", index=True)
 
     plt.style.use("seaborn-v0_8-paper")
-    plt.figure(figsize=(6.8, 3.8), dpi=300)
+    plt.figure(figsize=(6.8, 3.8))
     plt.plot(
         intensity_performance_series,
         marker="o",
@@ -69,6 +65,14 @@ def intensity_performance(i):
         linewidth=0.5,
         markersize=1,
     )
+    # plt.plot(
+    #     intensity_performance_top_series,
+    #     marker="o",
+    #     label="Top Effort performance",
+    #     color="orange",
+    #     linewidth=0.5,
+    #     markersize=1,
+    # )
     plt.xlabel("Date")
     plt.ylabel("Predicted Power (watts)")
     plt.title(f"High-intensity performance Metric Over Time ({athlete_id})")
